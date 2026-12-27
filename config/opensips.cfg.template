@@ -810,6 +810,14 @@ route {
     # ---- Peering: outbound PSTN from Asterisk (Phases 1–2) ----
     # Must run before is_from_gw: fleet node IPs also appear in dr_gateways as inbound destinations.
     route(CHECK_IS_FROM_ASTERISK);
+    if (is_method("INVITE") && is_present_hf("X-PBX3-Call")) {
+        if ($var(is_from_asterisk) == 1) {
+            route(FLEET_SHORT_CALL);
+            exit;
+        }
+        # Only trusted home nodes may mark emergency or service calls.
+        remove_hf("X-PBX3-Call");
+    }
     if (is_method("INVITE") && $var(is_from_asterisk) == 1 && $(rU{s.len}) > 7) {
         # Phase 1 fleet wire: home must send +E.164 (or digit E.164). Habit 0…/00…
         # rejected here — do not let Peer strip mangle national into junk (lab: 01924…→09249…).
@@ -822,6 +830,7 @@ route {
             exit;
         }
         # Render dialled + CLI for selected carrier Peer dialect= in attrs.
+        route(DIALECT_CAPTURE_IDENTITY);
         route(DIALECT_OUTBOUND_RENDER);
         # Asterisk often sends Route: <sip:sbc…;lr>. Consumed by us for routing, but
         # leftover Route toward a non-carrier host makes Twilio silent-drop INVITEs
@@ -2862,6 +2871,129 @@ route[DIALECT_INBOUND_CLI_NORMALIZE] {
 
 # Outbound after do_routing: render $rU (+ CLI) for Peer dialect.
 # do_routing may already have applied strip/pri_prefix; $rU is typically digit E.164.
+# Emergency calls and non-emergency service codes from a trusted home node.
+# X-PBX3-Call: kind=emergency|service;tenant=<shortuid>;country=<ISO>;number=<digits>
+# Tenant origin comes only from the local projection of the fleet catalog.
+route[FLEET_SHORT_CALL] {
+    $var(edge_marker) = $hdr(X-PBX3-Call);
+    $var(edge_duplicate) = $(hdr(X-PBX3-Call)[1]);
+    remove_hf("X-PBX3-Call");
+
+    if (($var(edge_duplicate) != "" && $var(edge_duplicate) != "<null>") ||
+        $var(edge_marker) !~ "^kind=(emergency|service);tenant=[A-Za-z0-9_-]+;country=[A-Z]+;number=[0-9*#]+$") {
+        sl_send_reply(400, "Invalid short call marker");
+        exit;
+    }
+
+    $var(query) = "SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX('" + $(var(edge_marker){s.escape.common}) + "',';',1),'=',-1),';',1), SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX('" + $(var(edge_marker){s.escape.common}) + "',';',2),';',-1),'=',-1), SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX('" + $(var(edge_marker){s.escape.common}) + "',';',3),';',-1),'=',-1), SUBSTRING_INDEX(SUBSTRING_INDEX('" + $(var(edge_marker){s.escape.common}) + "',';',-1),'=',-1)";
+    if (!sql_query($var(query), "$avp(edge_kind);$avp(edge_tenant);$avp(edge_country);$avp(edge_number)")) {
+        sl_send_reply(503, "Short call data unavailable");
+        exit;
+    }
+    $var(edge_kind) = $(avp(edge_kind)[0]);
+    $var(edge_tenant) = $(avp(edge_tenant)[0]);
+    $var(edge_country) = $(avp(edge_country)[0]);
+    $var(edge_number) = $(avp(edge_number)[0]);
+
+    if ($(var(edge_number){s.len}) < 2 || $(var(edge_number){s.len}) > 6 ||
+        $var(edge_number) !~ "[0-9]") {
+        sl_send_reply(400, "Invalid short call number");
+        exit;
+    }
+    if ($var(edge_kind) == "emergency" && $var(edge_number) !~ "^[0-9]+$") {
+        sl_send_reply(400, "Invalid emergency number");
+        exit;
+    }
+    $var(edge_ruri) = $rU;
+    if ($var(edge_ruri) =~ "%23" || $var(edge_ruri) =~ "%2[bB]") {
+        $var(edge_ruri) = $(var(edge_ruri){s.unescape.param});
+    }
+    if ($var(edge_ruri) != $var(edge_number)) {
+        sl_send_reply(400, "Short call number mismatch");
+        exit;
+    }
+
+    $var(query) = "SELECT COUNT(DISTINCT d.id), COALESCE(MAX(CASE WHEN LOCATE(';country=',CONCAT(';',REPLACE(COALESCE(d.attrs,''),' ',''),';')) > 0 THEN SUBSTRING_INDEX(SUBSTRING_INDEX(CONCAT(';',REPLACE(COALESCE(d.attrs,''),' ',''),';'),';country=',-1),';',1) ELSE '' END),'') FROM domain d JOIN dispatcher p ON p.setid=d.setid WHERE LOCATE(';tenant=" + $(var(edge_tenant){s.escape.common}) + ";', CONCAT(';',REPLACE(COALESCE(d.attrs,''),' ',''),';')) > 0 AND (p.destination='sip:" + $si + "' OR LOCATE('sip:" + $si + ":',p.destination)=1 OR LOCATE('sip:" + $si + ";',p.destination)=1 OR LOCATE(';source_ip=" + $si + ";', CONCAT(';',REPLACE(COALESCE(p.attrs,''),' ',''),';')) > 0)";
+    if (!sql_query($var(query), "$avp(edge_domain_count);$avp(edge_domain_attrs)")) {
+        sl_send_reply(503, "Tenant origin unavailable");
+        exit;
+    }
+    if ($(avp(edge_domain_count)[0]) != "1") {
+        xlog("L_WARN", "Short call rejected: tenant $var(edge_tenant) is not projected to home node $si\n");
+        sl_send_reply(403, "Tenant origin not trusted");
+        exit;
+    }
+    $var(edge_origin) = $(avp(edge_domain_attrs)[0]);
+    if ($var(edge_origin) == "" || $var(edge_origin) == "<null>" ||
+        $var(edge_origin) !~ "^[A-Z]+$") {
+        xlog("L_WARN", "Short call rejected: no projected country for tenant $var(edge_tenant)\n");
+        sl_send_reply(503, "Tenant country unavailable");
+        exit;
+    }
+    if ($var(edge_origin) != $var(edge_country)) {
+        xlog("L_WARN", "Short call rejected: country mismatch for tenant $var(edge_tenant)\n");
+        sl_send_reply(403, "Tenant country mismatch");
+        exit;
+    }
+
+    $var(query) = "SELECT COALESCE(GROUP_CONCAT(gwid ORDER BY CASE WHEN LOCATE(';emergency=yes;',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) > 0 THEN 0 ELSE 1 END, id SEPARATOR ','),'') FROM dr_gateways WHERE state=0 AND LOCATE(';country=" + $(var(edge_origin){s.escape.common}) + ";', CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) > 0 AND LOCATE(';role=asterisk;',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) = 0 AND LOCATE(';role=inbound;',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) = 0 AND LOCATE(';fleet=node;',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) = 0";
+    if ($var(edge_kind) == "emergency") {
+        $var(query) = $var(query) + " AND LOCATE(';emergency=no;',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) = 0";
+    } else {
+        $var(query) = $var(query) + " AND LOCATE(';emergency=only;',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) = 0";
+    }
+    if (!sql_query($var(query), "$avp(edge_gateways)")) {
+        sl_send_reply(503, "Carrier data unavailable");
+        exit;
+    }
+    $var(edge_gwlist) = $(avp(edge_gateways)[0]);
+    if ($var(edge_gwlist) == "" || $var(edge_gwlist) == "<null>") {
+        xlog("L_WARN", "No $var(edge_kind) carrier for country $var(edge_origin)\n");
+        sl_send_reply(404, "No carrier for originating country");
+        exit;
+    }
+
+    $avp(edge_short_number) = $var(edge_number);
+    $avp(tu:edge_short_number) = $var(edge_number);
+    $rU = $var(edge_number);
+    if (!route_to_gw($var(edge_gwlist), $var(out_gw_attrs))) {
+        sl_send_reply(503, "No gateways");
+        exit;
+    }
+    xlog("Short call kind=$var(edge_kind) tenant=$var(edge_tenant) country=$var(edge_origin) gateways=$var(edge_gwlist)\n");
+    route(DIALECT_CAPTURE_IDENTITY);
+    route(DIALECT_OUTBOUND_RENDER);
+    remove_hf("Route");
+    record_route();
+    if (!create_dialog()) {
+        xlog("L_WARN", "Short call: create_dialog() failed Call-ID=$hdr(Call-ID)\n");
+    }
+    t_on_failure("DR_FAILOVER");
+    if (!t_relay()) {
+        sl_send_reply(503, "No gateways");
+    }
+    exit;
+}
+
+# Capture caller identity only from a trusted home node, for initial routing and failover.
+route[DIALECT_CAPTURE_IDENTITY] {
+    $avp(tu:edge_identity_trusted) = "1";
+    $avp(edge_identity_trusted) = "1";
+    if (is_present_hf("P-Asserted-Identity")) {
+        $var(home_pai_header) = $hdr(P-Asserted-Identity);
+        $var(home_pai_uri) = $(var(home_pai_header){nameaddr.uri});
+        $var(home_pai) = "";
+        if ($var(home_pai_uri) != NULL && $var(home_pai_uri) != "" && $var(home_pai_uri) != "<null>") {
+            $var(home_pai) = $(var(home_pai_uri){uri.user});
+        }
+        if ($var(home_pai) != NULL && $var(home_pai) != "" && $var(home_pai) != "<null>" &&
+            $var(home_pai) =~ "^\\+[1-9][0-9]+$" && $(var(home_pai){s.len}) <= 16) {
+            $avp(tu:edge_identity) = $var(home_pai);
+            $avp(edge_identity) = $var(home_pai);
+        }
+    }
+}
+
 route[DIALECT_OUTBOUND_RENDER] {
     $var(dialect) = $(var(out_gw_attrs){param.value,dialect});
     if ($var(dialect) == "<null>") {
@@ -2876,6 +3008,25 @@ route[DIALECT_OUTBOUND_RENDER] {
         }
         # CLI → +E.164; upstream carrier: PAID network; Gamma: PAID + From aligned.
         $var(craw) = $fU;
+        $var(cprivate) = 0;
+        $var(ctrusted) = 0;
+        if ($avp(tu:edge_identity_trusted) == "1" || $avp(edge_identity_trusted) == "1") {
+            $var(ctrusted) = 1;
+        }
+        if ($var(ctrusted) == 1) {
+            if ($avp(tu:edge_identity) != NULL && $avp(tu:edge_identity) != "") {
+                $var(craw) = $avp(tu:edge_identity);
+            } else if ($avp(edge_identity) != NULL && $avp(edge_identity) != "") {
+                $var(craw) = $avp(edge_identity);
+            }
+            if ($fU == "anonymous" || $fU == "Anonymous" || $fU == "withheld" ||
+                $fU == "restricted" || $fU == "unknown") {
+                $var(cprivate) = 1;
+            }
+            if (is_present_hf("Privacy") && $hdr(Privacy) != "none") {
+                $var(cprivate) = 1;
+            }
+        }
         if ($var(craw) != "" && $var(craw) != "<null>") {
             if ($(var(craw){s.substr,0,1}) == "+") {
                 $var(cplus) = $var(craw);
@@ -2888,12 +3039,32 @@ route[DIALECT_OUTBOUND_RENDER] {
             } else {
                 $var(cplus) = "";
             }
+            if ($var(ctrusted) == 1 && $var(cplus) != "") {
+                # Do not turn an internal extension or malformed value into a carrier identity.
+                if ($var(cplus) !~ "^\\+[1-9][0-9]+$" || $(var(cplus){s.len}) < 8 ||
+                    $(var(cplus){s.len}) > 16) {
+                    xlog("L_WARN", "DIALECT outbound CLI is not a usable +E.164 identity\n");
+                    $var(cplus) = "";
+                    remove_hf("P-Asserted-Identity");
+                    remove_hf("Remote-Party-ID");
+                }
+            }
             if ($var(cplus) != "") {
                 # Use SBC advertised public host — not $fd (often Asterisk private IP).
                 # Keep in sync with advertised_address= above (install replaces CHANGE_ME).
                 $var(idhost) = "CHANGE_ME";
                 $var(curi) = "sip:" + $var(cplus) + "@" + $var(idhost);
-                uac_replace_from("", $var(curi));
+                if ($var(cprivate) == 1) {
+                    uac_replace_from("Anonymous", "sip:anonymous@anonymous.invalid");
+                    if (!is_present_hf("Privacy")) {
+                        append_hf("Privacy: id\r\n");
+                    } else if ($hdr(Privacy) == "none") {
+                        remove_hf("Privacy");
+                        append_hf("Privacy: id\r\n");
+                    }
+                } else {
+                    uac_replace_from("", $var(curi));
+                }
                 remove_hf("P-Asserted-Identity");
                 $var(pai) = "P-Asserted-Identity: <sip:" + $var(cplus) + "@" + $var(idhost) + ">\r\n";
                 append_hf("$var(pai)");
@@ -2901,11 +3072,20 @@ route[DIALECT_OUTBOUND_RENDER] {
                     # Presentation = network when node sent a single CLI (RPID same as PAID).
                     remove_hf("Remote-Party-ID");
                     $var(rpid) = "Remote-Party-ID: <sip:" + $var(cplus) + "@" + $var(idhost) + ">;party=calling;screen=yes\r\n";
+                    if ($var(cprivate) == 1) {
+                        $var(rpid) = "Remote-Party-ID: <sip:" + $var(cplus) + "@" + $var(idhost) + ">;party=calling;screen=yes;privacy=full\r\n";
+                    }
                     append_hf("$var(rpid)");
                 }
                 xlog("DIALECT outbound CLI: +E.164=$var(cplus) dialect=$var(dialect) host=$var(idhost)\n");
             }
         }
+    }
+    # Short emergency and service numbers are sent unchanged to every carrier.
+    if ($avp(tu:edge_short_number) != NULL && $avp(tu:edge_short_number) != "") {
+        $rU = $avp(tu:edge_short_number);
+    } else if ($avp(edge_short_number) != NULL && $avp(edge_short_number) != "") {
+        $rU = $avp(edge_short_number);
     }
 }
 
@@ -2915,6 +3095,11 @@ failure_route[DR_FAILOVER] {
     }
     if (t_check_status("(408)|([456][0-9][0-9])")) {
         if (use_next_gw(, $var(out_gw_attrs))) {
+            if ($avp(tu:edge_short_number) != NULL && $avp(tu:edge_short_number) != "") {
+                $rU = $avp(tu:edge_short_number);
+            } else if ($avp(edge_short_number) != NULL && $avp(edge_short_number) != "") {
+                $rU = $avp(edge_short_number);
+            }
             route(DIALECT_OUTBOUND_RENDER);
             remove_hf("Route");
             t_on_failure("DR_FAILOVER");
