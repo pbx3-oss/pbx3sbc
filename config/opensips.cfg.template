@@ -2860,6 +2860,10 @@ route[DIALECT_INBOUND_CLI_NORMALIZE] {
     } else if ($(var(fraw){s.substr,0,1}) == "0") {
         $var(fplus) = "+44" + $(var(fraw){s.substr,1,0});
     } else if ($(var(fraw){s.substr,0,1}) =~ "[1-9]") {
+        # Short service numbers and extensions stay as received.
+        if ($(var(fraw){s.len}) <= 6) {
+            return;
+        }
         $var(fplus) = "+" + $var(fraw);
     } else {
         return;
