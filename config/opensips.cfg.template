@@ -2879,7 +2879,8 @@ route[FLEET_SHORT_CALL] {
     $var(edge_duplicate) = $(hdr(X-PBX3-Call)[1]);
     remove_hf("X-PBX3-Call");
 
-    if (($var(edge_duplicate) != "" && $var(edge_duplicate) != "<null>") ||
+    # Missing [1] is OpenSIPS NULL: neither "" nor the printed "<null>" string.
+    if (($var(edge_duplicate) != NULL && $var(edge_duplicate) != "" && $var(edge_duplicate) != "<null>") ||
         $var(edge_marker) !~ "^kind=(emergency|service);tenant=[A-Za-z0-9_-]+;country=[A-Z]+;number=[0-9*#]+$") {
         sl_send_reply(400, "Invalid short call marker");
         exit;

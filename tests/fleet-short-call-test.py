@@ -176,6 +176,9 @@ class FleetShortCallTest(unittest.TestCase):
             r'if \(\$var\(is_from_asterisk\) == 1\) \{\s*route\(FLEET_SHORT_CALL\);\s*exit;\s*\}\s*'
             r'# Only trusted home nodes may mark emergency or service calls\.\s*remove_hf\("X-PBX3-Call"\)',
         )
+        self.assertIn("$var(edge_duplicate) != NULL", ROUTE)
+        self.assertIn('$var(edge_duplicate) != ""', ROUTE)
+        self.assertIn('$var(edge_duplicate) != "<null>"', ROUTE)
         pattern = re.search(r'\$var\(edge_marker\) !~ "(.+)"\)', ROUTE).group(1)
         self.assertRegex("kind=emergency;tenant=france01;country=FR;number=15", pattern)
         self.assertRegex("kind=service;tenant=france01;country=FR;number=*31#", pattern)
