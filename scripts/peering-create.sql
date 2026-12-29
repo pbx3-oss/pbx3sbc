@@ -102,3 +102,10 @@ CREATE TABLE IF NOT EXISTS dbaliases (
 -- init-database.sh runs this script only when dr_gateways is missing, so the index is created once.
 -- If you run this script manually after tables exist, ignore duplicate-key error (1061) on the next line.
 CREATE INDEX target_idx ON dbaliases (username, domain);
+
+-- Per-carrier outbound identity overrides (From / PAID / Diversion).
+CREATE TABLE IF NOT EXISTS pbx3_carrier_identity (
+    carrier CHAR(64) NOT NULL PRIMARY KEY,
+    policy TEXT NOT NULL
+) ENGINE=InnoDB;
+

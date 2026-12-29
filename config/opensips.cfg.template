@@ -832,6 +832,7 @@ route {
         # Render dialled + CLI for selected carrier Peer dialect= in attrs.
         route(DIALECT_CAPTURE_IDENTITY);
         route(DIALECT_OUTBOUND_RENDER);
+        remove_hf("X-PBX3-In-Carrier");
         # Asterisk often sends Route: <sip:sbc…;lr>. Consumed by us for routing, but
         # leftover Route toward a non-carrier host makes Twilio silent-drop INVITEs
         # (no SIP reply, no Console log). Strip before carrier relay.
@@ -2709,6 +2710,7 @@ route[FROM_CARRIER] {
         # Fleet wire to Asterisk: +E.164 userpart.
         route(DIALECT_APPLY_PLUS_WIRE);
         route(DIALECT_INBOUND_CLI_NORMALIZE);
+        route(IDENTITY_MARK_INBOUND_CARRIER);
         # Record-Route so SBC ACK/BYE and Asterisk BYE stay on the SBC path.
         # Without this, Asterisk (rewrite_contact) BYEs to sip:caller@sbc and the
         # SBC loops to itself → 483 Too Many Hops; phones never see far-end hangup.
@@ -2731,6 +2733,7 @@ route[FROM_CARRIER] {
         xlog("FROM_CARRIER: alias resolved RURI=$ru\n");
         route(DIALECT_APPLY_PLUS_WIRE);
         route(DIALECT_INBOUND_CLI_NORMALIZE);
+        route(IDENTITY_MARK_INBOUND_CARRIER);
         record_route();
         if (!create_dialog()) {
             xlog("L_WARN", "FROM_CARRIER alias: create_dialog() failed Call-ID=$hdr(Call-ID)\n");
@@ -2968,6 +2971,7 @@ route[FLEET_SHORT_CALL] {
     xlog("Short call kind=$var(edge_kind) tenant=$var(edge_tenant) country=$var(edge_origin) gateways=$var(edge_gwlist)\n");
     route(DIALECT_CAPTURE_IDENTITY);
     route(DIALECT_OUTBOUND_RENDER);
+    remove_hf("X-PBX3-In-Carrier");
     remove_hf("Route");
     record_route();
     if (!create_dialog()) {
@@ -2980,10 +2984,34 @@ route[FLEET_SHORT_CALL] {
     exit;
 }
 
+# Tell the home which carrier delivered this inbound call, so hairpin identity
+# can tell same-carrier from cross-carrier when the call returns to the SBC.
+route[IDENTITY_MARK_INBOUND_CARRIER] {
+    $var(in_carrier) = $(var(carrier_gw_attrs){param.value,carrier});
+    if ($var(in_carrier) == NULL || $var(in_carrier) == "" || $var(in_carrier) == "<null>") {
+        return;
+    }
+    remove_hf("X-PBX3-In-Carrier");
+    append_hf("X-PBX3-In-Carrier: $var(in_carrier)\r\n");
+}
+
 # Capture caller identity only from a trusted home node, for initial routing and failover.
 route[DIALECT_CAPTURE_IDENTITY] {
     $avp(tu:edge_identity_trusted) = "1";
     $avp(edge_identity_trusted) = "1";
+    $avp(tu:edge_from) = $fU;
+    $avp(edge_from) = $fU;
+    $avp(tu:edge_privacy) = "0";
+    $avp(edge_privacy) = "0";
+    if ($fU == "anonymous" || $fU == "Anonymous" || $fU == "withheld" ||
+        $fU == "restricted" || $fU == "unknown") {
+        $avp(tu:edge_privacy) = "1";
+        $avp(edge_privacy) = "1";
+    }
+    if (is_present_hf("Privacy") && $hdr(Privacy) != "none") {
+        $avp(tu:edge_privacy) = "1";
+        $avp(edge_privacy) = "1";
+    }
     if (is_present_hf("P-Asserted-Identity")) {
         $var(home_pai_header) = $hdr(P-Asserted-Identity);
         $var(home_pai_uri) = $(var(home_pai_header){nameaddr.uri});
@@ -2991,11 +3019,219 @@ route[DIALECT_CAPTURE_IDENTITY] {
         if ($var(home_pai_uri) != NULL && $var(home_pai_uri) != "" && $var(home_pai_uri) != "<null>") {
             $var(home_pai) = $(var(home_pai_uri){uri.user});
         }
-        if ($var(home_pai) != NULL && $var(home_pai) != "" && $var(home_pai) != "<null>" &&
-            $var(home_pai) =~ "^\\+[1-9][0-9]+$" && $(var(home_pai){s.len}) <= 16) {
+        if ($var(home_pai) != NULL && $var(home_pai) != "" && $var(home_pai) != "<null>") {
             $avp(tu:edge_identity) = $var(home_pai);
             $avp(edge_identity) = $var(home_pai);
+            $avp(tu:edge_pai) = $var(home_pai);
+            $avp(edge_pai) = $var(home_pai);
         }
+    }
+    if (is_present_hf("Diversion")) {
+        $var(home_div_header) = $hdr(Diversion);
+        $var(home_div_uri) = $(var(home_div_header){nameaddr.uri});
+        $var(home_div) = "";
+        if ($var(home_div_uri) != NULL && $var(home_div_uri) != "" && $var(home_div_uri) != "<null>") {
+            $var(home_div) = $(var(home_div_uri){uri.user});
+        }
+        if ($var(home_div) != NULL && $var(home_div) != "" && $var(home_div) != "<null>") {
+            $avp(tu:edge_div) = $var(home_div);
+            $avp(edge_div) = $var(home_div);
+        }
+    }
+    if (is_present_hf("X-PBX3-In-Carrier")) {
+        $avp(tu:edge_in_carrier) = $hdr(X-PBX3-In-Carrier);
+        $avp(edge_in_carrier) = $hdr(X-PBX3-In-Carrier);
+    }
+}
+
+route[IDENTITY_PLUS] {
+    $var(cplus) = "";
+    if ($var(craw) == NULL || $var(craw) == "" || $var(craw) == "<null>") {
+        return;
+    }
+    if ($(var(craw){s.substr,0,1}) == "+") {
+        $var(cplus) = $var(craw);
+    } else if ($(var(craw){s.substr,0,2}) == "00") {
+        $var(cplus) = "+" + $(var(craw){s.substr,2,0});
+    } else if ($(var(craw){s.substr,0,1}) == "0") {
+        $var(cplus) = "+44" + $(var(craw){s.substr,1,0});
+    } else if ($(var(craw){s.substr,0,1}) =~ "[1-9]") {
+        $var(cplus) = "+" + $var(craw);
+    }
+    if ($var(cplus) != "" && ($var(cplus) !~ "^\\+[1-9][0-9]+$" ||
+        $(var(cplus){s.len}) < 8 || $(var(cplus){s.len}) > 16)) {
+        $var(cplus) = "";
+    }
+}
+
+route[IDENTITY_FORMAT] {
+    # $var(cplus) in +E.164; $var(id_fmt) plus|e164|national; result $var(cout)
+    $var(cout) = $var(cplus);
+    if ($var(id_fmt) == NULL || $var(id_fmt) == "<null>") {
+        $var(id_fmt) = "plus";
+    }
+    if ($var(cout) == "" || $var(id_fmt) == "" || $var(id_fmt) == "plus") {
+        return;
+    }
+    if ($var(id_fmt) == "e164" && $(var(cout){s.substr,0,1}) == "+") {
+        $var(cout) = $(var(cout){s.substr,1,0});
+        return;
+    }
+    if ($var(id_fmt) == "national") {
+        $var(id_iso) = $(var(out_gw_attrs){param.value,country});
+        if ($var(id_iso) == NULL || $var(id_iso) == "" || $var(id_iso) == "<null>") {
+            $var(id_iso) = "GB";
+        }
+        if (($var(id_iso) == "GB" || $var(id_iso) == "UK") && $(var(cout){s.substr,0,3}) == "+44") {
+            $var(cout) = "0" + $(var(cout){s.substr,3,0});
+        } else if ($var(id_iso) == "IE" && $(var(cout){s.substr,0,4}) == "+353") {
+            $var(cout) = "0" + $(var(cout){s.substr,4,0});
+        } else if (($var(id_iso) == "US" || $var(id_iso) == "CA") && $(var(cout){s.substr,0,2}) == "+1") {
+            $var(cout) = "1" + $(var(cout){s.substr,2,0});
+        } else if ($var(id_iso) == "FR" && $(var(cout){s.substr,0,3}) == "+33") {
+            $var(cout) = "0" + $(var(cout){s.substr,3,0});
+        } else if ($var(id_iso) == "DE" && $(var(cout){s.substr,0,3}) == "+49") {
+            $var(cout) = "0" + $(var(cout){s.substr,3,0});
+        } else if ($var(id_iso) == "NL" && $(var(cout){s.substr,0,3}) == "+31") {
+            $var(cout) = "0" + $(var(cout){s.substr,3,0});
+        }
+    }
+}
+
+route[IDENTITY_PICK] {
+    # $var(id_choice) original|pbx|tenant|trunk|explicit
+    $var(craw) = $var(id_pbx);
+    if ($var(id_choice) == "original" && $var(id_original) != "") {
+        $var(craw) = $var(id_original);
+    } else if ($var(id_choice) == "tenant" && $var(id_tenant) != "") {
+        $var(craw) = $var(id_tenant);
+    } else if ($var(id_choice) == "trunk" && $var(id_trunk) != "") {
+        $var(craw) = $var(id_trunk);
+    } else if ($var(id_choice) == "explicit" && $var(id_explicit) != "") {
+        $var(craw) = $var(id_explicit);
+    }
+    route(IDENTITY_PLUS);
+}
+
+route[IDENTITY_APPLY_POLICY] {
+    $var(id_from) = $avp(tu:edge_from);
+    if ($var(id_from) == NULL || $var(id_from) == "") {
+        $var(id_from) = $avp(edge_from);
+    }
+    $var(id_pai) = $avp(tu:edge_pai);
+    if ($var(id_pai) == NULL || $var(id_pai) == "") {
+        $var(id_pai) = $avp(edge_pai);
+    }
+    if ($var(id_pai) == NULL || $var(id_pai) == "") {
+        $var(id_pai) = $avp(tu:edge_identity);
+    }
+    $var(id_div) = $avp(tu:edge_div);
+    if ($var(id_div) == NULL || $var(id_div) == "") {
+        $var(id_div) = $avp(edge_div);
+    }
+    $var(id_in_carrier) = $avp(tu:edge_in_carrier);
+    if ($var(id_in_carrier) == NULL || $var(id_in_carrier) == "") {
+        $var(id_in_carrier) = $avp(edge_in_carrier);
+    }
+    $var(id_out_carrier) = $(var(out_gw_attrs){param.value,carrier});
+    $var(id_policy) = "";
+    if ($var(id_out_carrier) != NULL && $var(id_out_carrier) != "" && $var(id_out_carrier) != "<null>") {
+        $var(query) = "SELECT policy FROM pbx3_carrier_identity WHERE carrier='" +
+            $(var(id_out_carrier){s.escape.common}) + "'";
+        if (sql_query($var(query), "$avp(id_policy_row)")) {
+            $var(id_policy) = $(avp(id_policy_row)[0]);
+        }
+    }
+    if ($var(id_policy) == NULL || $var(id_policy) == "<null>") {
+        $var(id_policy) = "";
+    }
+
+    $var(id_hairpin) = 0;
+    if ($var(id_div) != NULL && $var(id_div) != "" && $var(id_div) != "<null>") {
+        $var(id_hairpin) = 1;
+    }
+    $var(id_same) = 0;
+    if ($var(id_hairpin) == 1 && $var(id_in_carrier) != NULL && $var(id_in_carrier) != "" &&
+        $var(id_in_carrier) != "<null>" && $var(id_in_carrier) == $var(id_out_carrier)) {
+        $var(id_same) = 1;
+    }
+
+    $var(id_original) = $var(id_from);
+    $var(id_tenant) = $var(id_pai);
+    if ($var(id_tenant) == NULL || $var(id_tenant) == "") {
+        $var(id_tenant) = $var(id_from);
+    }
+    $var(id_pbx) = $var(id_from);
+    if ($var(id_hairpin) == 1 && $var(id_div) != NULL && $var(id_div) != "") {
+        $var(id_pbx) = $var(id_div);
+    }
+    $var(id_trunk) = $(var(id_policy){param.value,carrier_clid});
+    if ($var(id_trunk) == NULL || $var(id_trunk) == "<null>") {
+        $var(id_trunk) = "";
+    }
+    $var(id_from_number) = $(var(id_policy){param.value,from_number});
+    if ($var(id_from_number) == NULL || $var(id_from_number) == "<null>") {
+        $var(id_from_number) = "";
+    }
+    $var(id_pai_number) = $(var(id_policy){param.value,pai_number});
+    if ($var(id_pai_number) == NULL || $var(id_pai_number) == "<null>") {
+        $var(id_pai_number) = "";
+    }
+
+    if ($var(id_hairpin) == 1) {
+        $var(id_choice) = $(var(id_policy){param.value,cross_from});
+        if ($var(id_same) == 1) {
+            $var(id_choice) = $(var(id_policy){param.value,same_from});
+        }
+        if ($var(id_choice) == NULL || $var(id_choice) == "" || $var(id_choice) == "<null>") {
+            $var(id_choice) = "original";
+        }
+        $var(id_explicit) = $var(id_from_number);
+        route(IDENTITY_PICK);
+        $var(id_from_out) = $var(cplus);
+        $var(id_choice) = $(var(id_policy){param.value,cross_pai});
+        if ($var(id_same) == 1) {
+            $var(id_choice) = $(var(id_policy){param.value,same_pai});
+        }
+        if ($var(id_choice) == NULL || $var(id_choice) == "" || $var(id_choice) == "<null>") {
+            $var(id_choice) = "tenant";
+        }
+        $var(id_explicit) = $var(id_pai_number);
+        route(IDENTITY_PICK);
+        $var(id_pai_out) = $var(cplus);
+        $var(id_div_choice) = $(var(id_policy){param.value,diversion});
+        if ($var(id_div_choice) == NULL || $var(id_div_choice) == "" || $var(id_div_choice) == "<null>") {
+            $var(id_div_choice) = "pbx";
+        }
+    } else {
+        $var(id_choice) = $(var(id_policy){param.value,direct_from});
+        if ($var(id_choice) == NULL || $var(id_choice) == "" || $var(id_choice) == "<null>") {
+            $var(id_choice) = "pbx";
+        }
+        $var(id_explicit) = $var(id_from_number);
+        route(IDENTITY_PICK);
+        $var(id_from_out) = $var(cplus);
+        $var(id_choice) = $(var(id_policy){param.value,direct_pai});
+        if ($var(id_choice) == NULL || $var(id_choice) == "" || $var(id_choice) == "<null>") {
+            $var(id_choice) = "tenant";
+        }
+        $var(id_explicit) = $var(id_pai_number);
+        route(IDENTITY_PICK);
+        $var(id_pai_out) = $var(cplus);
+        $var(id_div_choice) = "omit";
+        if ($var(id_div) != NULL && $var(id_div) != "") {
+            $var(id_div_choice) = $(var(id_policy){param.value,diversion});
+            if ($var(id_div_choice) == NULL || $var(id_div_choice) == "" || $var(id_div_choice) == "<null>") {
+                $var(id_div_choice) = "pbx";
+            }
+        }
+    }
+    $var(id_div_out) = "";
+    if ($var(id_div_choice) != "omit") {
+        $var(id_choice) = $var(id_div_choice);
+        $var(id_explicit) = $var(id_from_number);
+        route(IDENTITY_PICK);
+        $var(id_div_out) = $var(cplus);
     }
 }
 
@@ -3011,80 +3247,69 @@ route[DIALECT_OUTBOUND_RENDER] {
         if ($(rU{s.substr,0,1}) != "+") {
             $rU = "+" + $rU;
         }
-        # CLI → +E.164; upstream carrier: PAID network; Gamma: PAID + From aligned.
-        $var(craw) = $fU;
+    }
+
+    $var(ctrusted) = 0;
+    if ($avp(tu:edge_identity_trusted) == "1" || $avp(edge_identity_trusted) == "1") {
+        $var(ctrusted) = 1;
+    }
+    if ($var(ctrusted) == 1) {
+        route(IDENTITY_APPLY_POLICY);
         $var(cprivate) = 0;
-        $var(ctrusted) = 0;
-        if ($avp(tu:edge_identity_trusted) == "1" || $avp(edge_identity_trusted) == "1") {
-            $var(ctrusted) = 1;
+        if ($avp(tu:edge_privacy) == "1" || $avp(edge_privacy) == "1") {
+            $var(cprivate) = 1;
         }
-        if ($var(ctrusted) == 1) {
-            if ($avp(tu:edge_identity) != NULL && $avp(tu:edge_identity) != "") {
-                $var(craw) = $avp(tu:edge_identity);
-            } else if ($avp(edge_identity) != NULL && $avp(edge_identity) != "") {
-                $var(craw) = $avp(edge_identity);
-            }
-            if ($fU == "anonymous" || $fU == "Anonymous" || $fU == "withheld" ||
-                $fU == "restricted" || $fU == "unknown") {
-                $var(cprivate) = 1;
-            }
-            if (is_present_hf("Privacy") && $hdr(Privacy) != "none") {
-                $var(cprivate) = 1;
-            }
-        }
-        if ($var(craw) != "" && $var(craw) != "<null>") {
-            if ($(var(craw){s.substr,0,1}) == "+") {
-                $var(cplus) = $var(craw);
-            } else if ($(var(craw){s.substr,0,2}) == "00") {
-                $var(cplus) = "+" + $(var(craw){s.substr,2,0});
-            } else if ($(var(craw){s.substr,0,1}) == "0") {
-                $var(cplus) = "+44" + $(var(craw){s.substr,1,0});
-            } else if ($(var(craw){s.substr,0,1}) =~ "[1-9]") {
-                $var(cplus) = "+" + $var(craw);
+        $var(idhost) = "CHANGE_ME";
+        $var(id_fmt) = $(var(id_policy){param.value,from_format});
+        $var(cplus) = $var(id_from_out);
+        route(IDENTITY_FORMAT);
+        $var(from_wire) = $var(cout);
+        $var(id_fmt) = $(var(id_policy){param.value,pai_format});
+        $var(cplus) = $var(id_pai_out);
+        route(IDENTITY_FORMAT);
+        $var(pai_wire) = $var(cout);
+        if ($var(from_wire) != "" && $var(from_wire) != "<null>") {
+            if ($var(cprivate) == 1) {
+                uac_replace_from("Anonymous", "sip:anonymous@anonymous.invalid");
+                if (!is_present_hf("Privacy")) {
+                    append_hf("Privacy: id\r\n");
+                } else if ($hdr(Privacy) == "none") {
+                    remove_hf("Privacy");
+                    append_hf("Privacy: id\r\n");
+                }
             } else {
-                $var(cplus) = "";
-            }
-            if ($var(ctrusted) == 1 && $var(cplus) != "") {
-                # Do not turn an internal extension or malformed value into a carrier identity.
-                if ($var(cplus) !~ "^\\+[1-9][0-9]+$" || $(var(cplus){s.len}) < 8 ||
-                    $(var(cplus){s.len}) > 16) {
-                    xlog("L_WARN", "DIALECT outbound CLI is not a usable +E.164 identity\n");
-                    $var(cplus) = "";
-                    remove_hf("P-Asserted-Identity");
-                    remove_hf("Remote-Party-ID");
-                }
-            }
-            if ($var(cplus) != "") {
-                # Use SBC advertised public host — not $fd (often Asterisk private IP).
-                # Keep in sync with advertised_address= above (install replaces CHANGE_ME).
-                $var(idhost) = "CHANGE_ME";
-                $var(curi) = "sip:" + $var(cplus) + "@" + $var(idhost);
-                if ($var(cprivate) == 1) {
-                    uac_replace_from("Anonymous", "sip:anonymous@anonymous.invalid");
-                    if (!is_present_hf("Privacy")) {
-                        append_hf("Privacy: id\r\n");
-                    } else if ($hdr(Privacy) == "none") {
-                        remove_hf("Privacy");
-                        append_hf("Privacy: id\r\n");
-                    }
-                } else {
-                    uac_replace_from("", $var(curi));
-                }
-                remove_hf("P-Asserted-Identity");
-                $var(pai) = "P-Asserted-Identity: <sip:" + $var(cplus) + "@" + $var(idhost) + ">\r\n";
-                append_hf("$var(pai)");
-                if ($var(dialect) == "uk-magrathea") {
-                    # Presentation = network when node sent a single CLI (RPID same as PAID).
-                    remove_hf("Remote-Party-ID");
-                    $var(rpid) = "Remote-Party-ID: <sip:" + $var(cplus) + "@" + $var(idhost) + ">;party=calling;screen=yes\r\n";
-                    if ($var(cprivate) == 1) {
-                        $var(rpid) = "Remote-Party-ID: <sip:" + $var(cplus) + "@" + $var(idhost) + ">;party=calling;screen=yes;privacy=full\r\n";
-                    }
-                    append_hf("$var(rpid)");
-                }
-                xlog("DIALECT outbound CLI: +E.164=$var(cplus) dialect=$var(dialect) host=$var(idhost)\n");
+                $var(curi) = "sip:" + $var(from_wire) + "@" + $var(idhost);
+                uac_replace_from("", $var(curi));
             }
         }
+        if ($var(pai_wire) != "" && $var(pai_wire) != "<null>") {
+            remove_hf("P-Asserted-Identity");
+            $var(pai) = "P-Asserted-Identity: <sip:" + $var(pai_wire) + "@" + $var(idhost) + ">\r\n";
+            append_hf("$var(pai)");
+        }
+        if ($var(dialect) == "uk-magrathea" && $var(pai_wire) != "") {
+            remove_hf("Remote-Party-ID");
+            $var(rpid_user) = $var(from_wire);
+            if ($var(rpid_user) == "" || $var(cprivate) == 1) {
+                $var(rpid_user) = $var(pai_wire);
+            }
+            $var(rpid) = "Remote-Party-ID: <sip:" + $var(rpid_user) + "@" + $var(idhost) + ">;party=calling;screen=yes\r\n";
+            if ($var(cprivate) == 1) {
+                $var(rpid) = "Remote-Party-ID: <sip:" + $var(pai_wire) + "@" + $var(idhost) + ">;party=calling;screen=yes;privacy=full\r\n";
+            }
+            append_hf("$var(rpid)");
+        }
+        if ($var(id_div_out) != "") {
+            $var(id_fmt) = $(var(id_policy){param.value,diversion_format});
+            $var(cplus) = $var(id_div_out);
+            route(IDENTITY_FORMAT);
+            remove_hf("Diversion");
+            $var(div) = "Diversion: <sip:" + $var(cout) + "@" + $var(idhost) + ">\r\n";
+            append_hf("$var(div)");
+        } else if ($var(id_div_choice) == "omit") {
+            remove_hf("Diversion");
+        }
+        xlog("DIALECT outbound identity: From=$var(from_wire) PAID=$var(pai_wire) Diversion=$var(id_div_out) dialect=$var(dialect)\n");
     }
     # Short emergency and service numbers are sent unchanged to every carrier.
     if ($avp(tu:edge_short_number) != NULL && $avp(tu:edge_short_number) != "") {
@@ -3106,6 +3331,7 @@ failure_route[DR_FAILOVER] {
                 $rU = $avp(edge_short_number);
             }
             route(DIALECT_OUTBOUND_RENDER);
+            remove_hf("X-PBX3-In-Carrier");
             remove_hf("Route");
             t_on_failure("DR_FAILOVER");
             if (!t_relay()) {
