@@ -339,6 +339,15 @@ else
     fi
 fi
 
+# Per-carrier identity policy (existing installs already have dr_gateways).
+mysql -u "$DB_USER" -p"$DB_PASS" "$DB_NAME" <<'EOF'
+CREATE TABLE IF NOT EXISTS pbx3_carrier_identity (
+    carrier CHAR(64) NOT NULL PRIMARY KEY,
+    policy TEXT NOT NULL
+) ENGINE=InnoDB;
+EOF
+echo "  ✓ pbx3_carrier_identity table ready"
+
 echo "Custom tables and schema modifications created successfully."
 
 echo "Database initialized successfully!"
