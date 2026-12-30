@@ -2705,10 +2705,12 @@ route[FROM_CARRIER] {
     xlog("FROM_CARRIER: INVITE from carrier $si RURI=$ru attrs=$var(carrier_gw_attrs)\n");
     # Normalize carrier dialled DID → digit E.164 for drouting/alias; stash +E.164 for Asterisk wire.
     route(DIALECT_INBOUND_NORMALIZE);
+    $var(in_did) = $rU;
     if (do_routing(1, , , , $var(ast_gw_attrs))) {
         # Phase 4: prefix group → Asterisk gateway from dr_gateways
         # Fleet wire to Asterisk: +E.164 userpart.
         route(DIALECT_APPLY_PLUS_WIRE);
+        route(DIALECT_INBOUND_TENANT_COUNTRY);
         route(DIALECT_INBOUND_CLI_NORMALIZE);
         route(IDENTITY_MARK_INBOUND_CARRIER);
         # Record-Route so SBC ACK/BYE and Asterisk BYE stay on the SBC path.
@@ -2732,7 +2734,6 @@ route[FROM_CARRIER] {
     if (alias_db_lookup("dbaliases", "d")) {
         xlog("FROM_CARRIER: alias resolved RURI=$ru\n");
         route(DIALECT_APPLY_PLUS_WIRE);
-        route(DIALECT_INBOUND_CLI_NORMALIZE);
         route(IDENTITY_MARK_INBOUND_CARRIER);
         record_route();
         if (!create_dialog()) {
@@ -2750,6 +2751,8 @@ route[FROM_CARRIER] {
             sl_send_reply(404, "Unknown domain");
             exit;
         }
+        route(DIALECT_INBOUND_TENANT_COUNTRY);
+        route(DIALECT_INBOUND_CLI_NORMALIZE);
         $var(setid_str) = $(var(attrs){param.value,setid});
         if ($var(setid_str) == "" || $var(setid_str) == "<null>") {
             xlog("L_ERR", "FROM_CARRIER alias: no setid for domain=$var(domain) attrs=$var(attrs)\n");
@@ -2849,31 +2852,126 @@ route[DIALECT_INBOUND_NORMALIZE] {
     $rU = $var(num);
 }
 
-# Normalize From userpart toward +E.164 for Asterisk (best-effort UK).
+# Receiving tenant country for inbound CLI. Uses the projected domain country
+# (Rule 13). Unknown or Custom leaves national caller ID as received so the
+# home can convert it with the tenant numbering plan.
+route[DIALECT_INBOUND_TENANT_COUNTRY] {
+    $var(in_iso) = "";
+    $var(in_cc) = "";
+    $var(in_nat) = "";
+    $var(in_idd) = "";
+    $var(in_tenant) = "";
+
+    if ($rd != NULL && $rd != "" && is_domain_local($rd, $var(in_dom_attrs))) {
+        $var(in_iso) = $(var(in_dom_attrs){param.value,country});
+    } else if ($var(in_did) != NULL && $var(in_did) != "" && $var(in_did) =~ "^[0-9]+$") {
+        $var(query) = "SELECT COALESCE((SELECT attrs FROM dr_rules WHERE groupid=1 AND '" +
+            $(var(in_did){s.escape.common}) + "' LIKE CONCAT(prefix,'%') ORDER BY CHAR_LENGTH(prefix) DESC LIMIT 1),'')";
+        if (sql_query($var(query), "$avp(in_did_attrs)")) {
+            $var(in_did_attrs) = $(avp(in_did_attrs)[0]);
+            if ($var(in_did_attrs) != NULL && $var(in_did_attrs) != "" && $var(in_did_attrs) != "<null>") {
+                $var(query) = "SELECT SUBSTRING_INDEX(SUBSTRING_INDEX(CONCAT(';',REPLACE('" +
+                    $(var(in_did_attrs){s.escape.common}) + "',' ',''),';'),';tenant=',-1),';',1)";
+                if (sql_query($var(query), "$avp(in_tenant)")) {
+                    $var(in_tenant) = $(avp(in_tenant)[0]);
+                }
+            }
+        }
+        if ($var(in_tenant) != NULL && $var(in_tenant) != "" && $var(in_tenant) != "<null>" &&
+            $var(in_tenant) =~ "^[A-Za-z0-9_-]+$") {
+            $var(query) = "SELECT COALESCE(MAX(CASE WHEN LOCATE(';country=',CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) > 0 THEN SUBSTRING_INDEX(SUBSTRING_INDEX(CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';'),';country=',-1),';',1) ELSE '' END),'') FROM domain WHERE LOCATE(';tenant=" +
+                $(var(in_tenant){s.escape.common}) + ";', CONCAT(';',REPLACE(COALESCE(attrs,''),' ',''),';')) > 0";
+            if (sql_query($var(query), "$avp(in_iso)")) {
+                $var(in_iso) = $(avp(in_iso)[0]);
+            }
+        }
+    }
+
+    if ($var(in_iso) == NULL || $var(in_iso) == "" || $var(in_iso) == "<null>") {
+        $var(in_iso) = "";
+        return;
+    }
+    if ($var(in_iso) == "UK") {
+        $var(in_iso) = "GB";
+    }
+    if ($var(in_iso) == "GB") {
+        $var(in_cc) = "44";
+        $var(in_nat) = "0";
+        $var(in_idd) = "00";
+    } else if ($var(in_iso) == "IE") {
+        $var(in_cc) = "353";
+        $var(in_nat) = "0";
+        $var(in_idd) = "00";
+    } else if ($var(in_iso) == "US" || $var(in_iso) == "CA") {
+        $var(in_cc) = "1";
+        $var(in_idd) = "011";
+    } else if ($var(in_iso) == "FR") {
+        $var(in_cc) = "33";
+        $var(in_nat) = "0";
+        $var(in_idd) = "00";
+    } else if ($var(in_iso) == "DE") {
+        $var(in_cc) = "49";
+        $var(in_nat) = "0";
+        $var(in_idd) = "00";
+    } else if ($var(in_iso) == "NL") {
+        $var(in_cc) = "31";
+        $var(in_nat) = "0";
+        $var(in_idd) = "00";
+    }
+    xlog("DIALECT inbound tenant country=$var(in_iso) cc=$var(in_cc)\n");
+}
+
+# Normalize From userpart toward +E.164 using the receiving tenant country.
 route[DIALECT_INBOUND_CLI_NORMALIZE] {
     $var(fraw) = $fU;
+    $var(fplus) = "";
     if ($var(fraw) == "" || $var(fraw) == "<null>") {
         return;
     }
     if ($(var(fraw){s.substr,0,1}) == "+") {
         return;
     }
-    if ($(var(fraw){s.substr,0,2}) == "00") {
-        $var(fplus) = "+" + $(var(fraw){s.substr,2,0});
-    } else if ($(var(fraw){s.substr,0,1}) == "0") {
-        $var(fplus) = "+44" + $(var(fraw){s.substr,1,0});
-    } else if ($(var(fraw){s.substr,0,1}) =~ "[1-9]") {
-        # Short service numbers and extensions stay as received.
-        if ($(var(fraw){s.len}) <= 6) {
-            return;
+    # Short service numbers and extensions stay as received.
+    if ($var(fraw) =~ "^[0-9]+$" && $(var(fraw){s.len}) <= 6) {
+        return;
+    }
+    if ($var(in_cc) == "1") {
+        if ($(var(fraw){s.substr,0,3}) == "011" && $(var(fraw){s.len}) > 3) {
+            $var(fplus) = "+" + $(var(fraw){s.substr,3,0});
+        } else if ($(var(fraw){s.len}) == 10 && $var(fraw) =~ "^[2-9][0-9]+$") {
+            $var(fplus) = "+1" + $var(fraw);
+        } else if ($(var(fraw){s.len}) == 11 && $var(fraw) =~ "^1[2-9][0-9]+$") {
+            $var(fplus) = "+" + $var(fraw);
         }
+    } else if ($var(in_cc) == "353") {
+        if ($(var(fraw){s.substr,0,2}) == "00" && $(var(fraw){s.len}) > 2) {
+            $var(fplus) = "+" + $(var(fraw){s.substr,2,0});
+        } else if ($(var(fraw){s.substr,0,1}) == "0" && $(var(fraw){s.len}) > 1) {
+            $var(fplus) = "+353" + $(var(fraw){s.substr,1,0});
+        } else if ($(var(fraw){s.substr,0,3}) == "353" && $(var(fraw){s.len}) > 3) {
+            $var(fplus) = "+" + $var(fraw);
+        }
+    } else if ($var(in_cc) != NULL && $var(in_cc) != "") {
+        if ($(var(fraw){s.substr,0,2}) == "00" && $(var(fraw){s.len}) > 2) {
+            $var(fplus) = "+" + $(var(fraw){s.substr,2,0});
+        } else if ($(var(fraw){s.substr,0,1}) == "0" && $(var(fraw){s.len}) > 1) {
+            $var(fplus) = "+" + $var(in_cc) + $(var(fraw){s.substr,1,0});
+        } else if ($(var(fraw){s.substr,0,2}) == $var(in_cc) && $(var(fraw){s.len}) > 2) {
+            $var(fplus) = "+" + $var(fraw);
+        }
+    } else if ($(var(fraw){s.substr,0,2}) == "00" && $(var(fraw){s.len}) > 2) {
+        $var(fplus) = "+" + $(var(fraw){s.substr,2,0});
+    } else if ($(var(fraw){s.substr,0,1}) =~ "[1-9]" && $(var(fraw){s.len}) > 6) {
         $var(fplus) = "+" + $var(fraw);
     } else {
         return;
     }
+    if ($var(fplus) == "" || $var(fplus) !~ "^\\+[1-9][0-9]+$") {
+        return;
+    }
     $var(furi) = "sip:" + $var(fplus) + "@" + $fd;
     uac_replace_from("", $var(furi));
-    xlog("DIALECT inbound CLI: From user → $var(fplus)\n");
+    xlog("DIALECT inbound CLI: From user → $var(fplus) country=$var(in_iso)\n");
 }
 
 # Outbound after do_routing: render $rU (+ CLI) for Peer dialect.
